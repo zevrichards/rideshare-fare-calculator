@@ -297,7 +297,7 @@ class RideTriggerAccessibilityService : AccessibilityService() {
                         startPostCloseWatch(packageName)
                     }
                 } else {
-                    logBoth("Driver clicked '$clickedText' to dismiss payment screen on$packageName")
+                    logBoth("Driver clicked '$clickedText' to dismiss payment screen on $packageName")
                     triggerPendingPostPaymentOnlineToggle(packageName)
                 }
             }
@@ -307,7 +307,7 @@ class RideTriggerAccessibilityService : AccessibilityService() {
     private fun handleWindowStateChanged(event: AccessibilityEvent, packageName: String) {
         val eventText = event.text?.joinToString(" | ")
         val texts = collectScreenTexts(packageName)
-        val windowKey = "$packageName\vert{}${event.className}|$eventText\vert{}${describeScreen(texts)}"
+        val windowKey = "$packageName|${event.className}|$eventText|${describeScreen(texts)}"
         if (windowKey != lastLoggedWindowKey) {
             lastLoggedWindowKey = windowKey
             logBoth("window changed pkg=$packageName class=${event.className} text=$eventText")
@@ -358,6 +358,12 @@ class RideTriggerAccessibilityService : AccessibilityService() {
             DailyEarnings.record(this, packageName, amount)
         }
 
+        // Allridi's surge is read off its request screen for the fare estimate, whether or not
+        // anything acts on the request (handleIncomingRequest is gated by the snipe-mode switch).
+        if (packageName == "product.allridi.driver" && detectIncomingRequestDistanceKm(packageName, texts) != null) {
+            lastSeenAllridiSurge = parseSurgeMultiplier(texts) ?: 1.0
+        }
+
         handleIncomingRequest(packageName, texts)
     }
 
@@ -371,7 +377,7 @@ class RideTriggerAccessibilityService : AccessibilityService() {
 
         // The unique ride id (TTRS) makes de-duping exact; otherwise the fare within a few minutes.
         val rideId = parseRideId(texts)
-        val key = if (rideId != null) "$packageName\vert{}$rideId" else "$packageName\vert{}$fare"
+        val key = if (rideId != null) "$packageName|$rideId" else "$packageName|$fare"
         val now = SystemClock.elapsedRealtime()
         if (key == lastRecordedRideKey && (rideId != null || now - lastRecordedRideAt < RIDE_FARE_DEDUPE_MS)) return
 
@@ -392,16 +398,16 @@ class RideTriggerAccessibilityService : AccessibilityService() {
         } else if (snapshot != null && ours != null) {
             // How close our own running figure was, so long-ride accuracy can be checked from the log.
             logBoth(
-                "Fare check $packageName: app=${"\%.2f".format(Locale.US, ours)} actual=${"%.2f".format(Locale.US, fare)} " +
+                "Fare check $packageName: app=${"%.2f".format(Locale.US, ours)} actual=${"%.2f".format(Locale.US, fare)} " +
                     "(km=${"%.2f".format(Locale.US, snapshot.distanceKm)}, " +
-                    "min=${"\%.1f".format(Locale.US, snapshot.elapsedMinutes)}, surge=x${snapshot.surgeMultiplier})",
+                    "min=${"%.1f".format(Locale.US, snapshot.elapsedMinutes)}, surge=x${snapshot.surgeMultiplier})",
             )
         }
 
         lastRecordedRideKey = key
         lastRecordedRideAt = now
         val total = DailyEarnings.addRide(this, packageName, fare)
-        logBoth("Ride fare ${"%.2f".format(Locale.US, fare)} added to $packageName's day total (after commission):${"%.2f".format(Locale.US, total)}")
+        logBoth("Ride fare ${"%.2f".format(Locale.US, fare)} added to $packageName's day total (after commission): ${"%.2f".format(Locale.US, total)}")
     }
 
     // Allridi's online home screen shows just "ON" (offline: "OFF"), none of the markers.
@@ -543,67 +549,67 @@ class RideTriggerAccessibilityService : AccessibilityService() {
     ) {
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-        if (!RateCardPreference.isSnipeModeEnabled(this) ||
-            acceptedPackage != null ||
-            FareTrackingService.activeSnapshot != null
-        ) {
-            requestActionInFlightKey = null
-            return
-        }
+        // if (!RateCardPreference.isSnipeModeEnabled(this) ||
+        //     acceptedPackage != null ||
+        //     FareTrackingService.activeSnapshot != null
+        // ) {
+        //     requestActionInFlightKey = null
+        //     return
+        // }
 
-        val root = rootInActiveWindow
-        if (root != null && root.packageName?.toString() == packageName) {
-            var clickedLabel: String? = null
-            for (label in candidateLabels) {
-                val actionBtn = findClickableActionButton(root, label)
-                if (actionBtn != null) {
-                    val result = actionBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    actionBtn.recycle()
-                    if (result) {
-                        clickedLabel = label
-                        break
-                    }
-                }
-            }
+        // val root = rootInActiveWindow
+        // if (root != null && root.packageName?.toString() == packageName) {
+        //     var clickedLabel: String? = null
+        //     for (label in candidateLabels) {
+        //         val actionBtn = findClickableActionButton(root, label)
+        //         if (actionBtn != null) {
+        //             val result = actionBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        //             actionBtn.recycle()
+        //             if (result) {
+        //                 clickedLabel = label 
+        //                 break
+        //             }
+        //         }
+        //     }
 
-            if (clickedLabel != null) {
-                root.recycle()
-                lastAlertedRequestKey = key
-                requestActionInFlightKey = null
-                logBoth("Tapped '$clickedLabel' for $packageName (dist: ${distanceKm}km, attempt=$attempt)")
-                if (isAccept) {
-                    setAcceptedPackageWithTimeout(packageName)
-                }
-                return
-            }
+        //     if (clickedLabel != null) {
+        //         root.recycle()
+        //         lastAlertedRequestKey = key
+        //         requestActionInFlightKey = null
+        //         logBoth("Tapped '$clickedLabel' for $packageName (dist: ${distanceKm}km, attempt=$attempt)")
+        //         if (isAccept) {
+        //             setAcceptedPackageWithTimeout(packageName)
+        //         }
+        //         return
+        //     }
 
-            if (attempt >= maxAttempts) {
-                val descriptors = mutableListOf<String>()
-                collectClickableDescriptors(root, descriptors)
-                logBoth(
-                    "Failed to tap ${candidateLabels.joinToString("/")} on $packageName after $attempt attempts " +
-                        "(dist=${distanceKm}km). Clickables: ${descriptors.joinToString(" | ")}",
-                )
-            }
-        }
-        root?.recycle()
+        //     if (attempt >= maxAttempts) {
+        //         val descriptors = mutableListOf<String>()
+        //         collectClickableDescriptors(root, descriptors)
+        //         logBoth(
+        //             "Failed to tap ${candidateLabels.joinToString("/")} on $packageName after $attempt attempts " +
+        //                 "(dist=${distanceKm}km). Clickables: ${descriptors.joinToString(" | ")}",
+        //         )
+        //     }
+        // }
+        // root?.recycle()
 
-        if (attempt < maxAttempts) {
-            Handler(Looper.getMainLooper()).postDelayed({
-                attemptRequestActionWithRetry(
-                    packageName = packageName,
-                    key = key,
-                    distanceKm = distanceKm,
-                    candidateLabels = candidateLabels,
-                    isAccept = isAccept,
-                    attempt = attempt + 1,
-                    maxAttempts = maxAttempts,
-                )
-            }, 300)
-        } else {
-            // Allow subsequent window events for this request to try again rather than locking out permanently
-            requestActionInFlightKey = null
-        }
+        // if (attempt < maxAttempts) {
+        //     Handler(Looper.getMainLooper()).postDelayed({
+        //         attemptRequestActionWithRetry(
+        //             packageName = packageName,
+        //             key = key,
+        //             distanceKm = distanceKm,
+        //             candidateLabels = candidateLabels,
+        //             isAccept = isAccept,
+        //             attempt = attempt + 1,
+        //             maxAttempts = maxAttempts,
+        //         )
+        //     }, 300)
+        // } else {
+        //     // Allow subsequent window events for this request to try again rather than locking out permanently
+        //     requestActionInFlightKey = null
+        // }
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     }
 
