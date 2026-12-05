@@ -26,6 +26,7 @@ interface FareOverlayNativeModule {
   setUseWazeEstimate(value: boolean): void;
   setFarRequestThresholdKm(value: number): void;
   setNearRequestThresholdKm(value: number): void;
+  setSnipeModeEnabled(enabled: boolean): void;
   addListener(eventName: string): void;
   removeListeners(count: number): void;
 }
@@ -205,6 +206,10 @@ export function mirrorFarRequestThresholdKm(value: number): void {
 
 export function mirrorNearRequestThresholdKm(value: number): void {
   nativeModule?.setNearRequestThresholdKm(value);
+}
+
+export function mirrorSnipeModeEnabled(enabled: boolean): void {
+  nativeModule?.setSnipeModeEnabled(enabled);
 }
 
 export function subscribeToTripCompleted(

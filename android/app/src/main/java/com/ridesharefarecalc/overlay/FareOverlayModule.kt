@@ -273,9 +273,21 @@ class FareOverlayModule(reactContext: ReactApplicationContext) :
     @ReactMethod
     fun removeListeners(count: Int) {}
 
+    @ReactMethod
+    fun setSnipeModeEnabled(enabled: Boolean) {
+        RateCardPreference.setSnipeModeEnabled(reactApplicationContext, enabled)
+    }
+
+    @ReactMethod
+    fun getSnipeModeEnabled(promise: Promise) {
+        promise.resolve(RateCardPreference.isSnipeModeEnabled(reactApplicationContext))
+    }
+
     private fun hasFineLocationPermission(): Boolean =
         ContextCompat.checkSelfPermission(
             reactApplicationContext,
             android.Manifest.permission.ACCESS_FINE_LOCATION,
         ) == PackageManager.PERMISSION_GRANTED
+
+    
 }

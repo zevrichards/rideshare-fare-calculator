@@ -21,6 +21,7 @@ object RateCardPreference {
     private const val KEY_USE_WAZE_ESTIMATE = "use_waze_estimate"
     private const val KEY_FAR_REQUEST_THRESHOLD_KM = "far_request_threshold_km"
     private const val KEY_NEAR_REQUEST_THRESHOLD_KM = "near_request_threshold_km"
+    private const val KEY_SNIPE_MODE_ENABLED = "snipe_mode_enabled"
 
     fun getRateCard(context: Context, id: String): RateCard {
         val default = RateCard.DEFAULTS.firstOrNull { it.id == id } ?: RateCard.TTRS
@@ -119,6 +120,20 @@ object RateCardPreference {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putFloat(KEY_NEAR_REQUEST_THRESHOLD_KM, value.toFloat())
+            .apply()
+    }
+
+    // Software gate for auto-accept/reject actions in RideTriggerAccessibilityService.
+    // Defaults to false so closing the app or rebooting never arms auto-actions unexpectedly.
+    fun isSnipeModeEnabled(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_SNIPE_MODE_ENABLED, false)
+    }
+
+    fun setSnipeModeEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SNIPE_MODE_ENABLED, enabled)
             .apply()
     }
 }

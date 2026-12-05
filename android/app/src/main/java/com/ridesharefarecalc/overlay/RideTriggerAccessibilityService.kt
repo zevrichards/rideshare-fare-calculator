@@ -21,7 +21,7 @@ import java.util.Locale
 /**
  * Opt-in detector for driver actions:
  * - Confirms pickup & tracks active trip lifecycle.
- * - Auto-accepts or auto-rejects incoming trip requests by pickup distance thresholds.
+ * - Auto-accepts or auto-rejects incoming trip requests by pickup distance thresholds (when Snipe Mode is enabled).
  * - Manages cross-app online/offline toggling upon trip start and after payment dismissal.
  *
  * Scoped via res/xml/accessibility_service_config.xml:
@@ -191,6 +191,7 @@ class RideTriggerAccessibilityService : AccessibilityService() {
     private var pendingToggle: PendingToggle? = null
     private var offlinedPackage: String? = null
     private var lastAlertedRequestKey: String? = null
+    private var requestActionInFlightKey: String? = null
 
     // Set once we've returned to the ride-active app after toggling the other app offline;
     // triggers a one-shot attempt to tap the "start navigation" icon button.
@@ -296,7 +297,7 @@ class RideTriggerAccessibilityService : AccessibilityService() {
                         startPostCloseWatch(packageName)
                     }
                 } else {
-                    logBoth("Driver clicked '$clickedText' to dismiss payment screen on $packageName")
+                    logBoth("Driver clicked '$clickedText' to dismiss payment screen on$packageName")
                     triggerPendingPostPaymentOnlineToggle(packageName)
                 }
             }
@@ -306,7 +307,7 @@ class RideTriggerAccessibilityService : AccessibilityService() {
     private fun handleWindowStateChanged(event: AccessibilityEvent, packageName: String) {
         val eventText = event.text?.joinToString(" | ")
         val texts = collectScreenTexts(packageName)
-        val windowKey = "$packageName|${event.className}|$eventText|${describeScreen(texts)}"
+        val windowKey = "$packageName\vert{}${event.className}|$eventText\vert{}${describeScreen(texts)}"
         if (windowKey != lastLoggedWindowKey) {
             lastLoggedWindowKey = windowKey
             logBoth("window changed pkg=$packageName class=${event.className} text=$eventText")
@@ -370,7 +371,7 @@ class RideTriggerAccessibilityService : AccessibilityService() {
 
         // The unique ride id (TTRS) makes de-duping exact; otherwise the fare within a few minutes.
         val rideId = parseRideId(texts)
-        val key = if (rideId != null) "$packageName|$rideId" else "$packageName|$fare"
+        val key = if (rideId != null) "$packageName\vert{}$rideId" else "$packageName\vert{}$fare"
         val now = SystemClock.elapsedRealtime()
         if (key == lastRecordedRideKey && (rideId != null || now - lastRecordedRideAt < RIDE_FARE_DEDUPE_MS)) return
 
@@ -391,16 +392,16 @@ class RideTriggerAccessibilityService : AccessibilityService() {
         } else if (snapshot != null && ours != null) {
             // How close our own running figure was, so long-ride accuracy can be checked from the log.
             logBoth(
-                "Fare check $packageName: app=${"%.2f".format(Locale.US, ours)} actual=${"%.2f".format(Locale.US, fare)} " +
+                "Fare check $packageName: app=${"\%.2f".format(Locale.US, ours)} actual=${"%.2f".format(Locale.US, fare)} " +
                     "(km=${"%.2f".format(Locale.US, snapshot.distanceKm)}, " +
-                    "min=${"%.1f".format(Locale.US, snapshot.elapsedMinutes)}, surge=x${snapshot.surgeMultiplier})",
+                    "min=${"\%.1f".format(Locale.US, snapshot.elapsedMinutes)}, surge=x${snapshot.surgeMultiplier})",
             )
         }
 
         lastRecordedRideKey = key
         lastRecordedRideAt = now
         val total = DailyEarnings.addRide(this, packageName, fare)
-        logBoth("Ride fare ${"%.2f".format(Locale.US, fare)} added to $packageName's day total (after commission): ${"%.2f".format(Locale.US, total)}")
+        logBoth("Ride fare ${"%.2f".format(Locale.US, fare)} added to $packageName's day total (after commission):${"%.2f".format(Locale.US, total)}")
     }
 
     // Allridi's online home screen shows just "ON" (offline: "OFF"), none of the markers.
@@ -474,20 +475,25 @@ class RideTriggerAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Evaluates incoming request distance against user-configured thresholds and triggers auto-action.
-     * 
+     * Evaluates incoming request distance against user-configured thresholds and triggers auto-action
+     * when Snipe Mode is enabled.
+     *
      * - Distance < Near Threshold: Triggers "Accept"
-     * - Distance > Far Threshold: Triggers "Cancel" (TTRS) or "REJECT" (AllRiDi)
-     * 
-     * Also guards against auto-accept race conditions across driver apps by checking if a ride is
-     * already accepted or active before executing a tap.
+     * - Distance > Far Threshold: Triggers "Cancel" / "Decline" / "Reject" (TTRS) or "REJECT" (AllRiDi)
+     *
+     * Only locks `lastAlertedRequestKey` after a click actually succeeds so animating popups
+     * are retried cleanly rather than ignored.
      */
     private fun handleIncomingRequest(packageName: String, texts: List<String>) {
+        // Gate auto-accept/reject behind the Snipe Mode toggle (defaults to OFF on boot/reinstall)
+        if (!RateCardPreference.isSnipeModeEnabled(this)) return
+
         // Guard 1: Never attempt auto-accept/reject if a ride is already accepted/locked or active
         if (acceptedPackage != null || FareTrackingService.activeSnapshot != null) return
 
         val distanceKm = detectIncomingRequestDistanceKm(packageName, texts) ?: run {
             lastAlertedRequestKey = null
+            requestActionInFlightKey = null
             return
         }
 
@@ -495,57 +501,110 @@ class RideTriggerAccessibilityService : AccessibilityService() {
             lastSeenAllridiSurge = parseSurgeMultiplier(texts) ?: 1.0
         }
 
-        // Avoid duplicate triggers for the same incoming request popup
         val key = "$packageName:$distanceKm"
-        if (key == lastAlertedRequestKey) return
-        lastAlertedRequestKey = key
+        if (key == lastAlertedRequestKey || key == requestActionInFlightKey) return
 
         val farThresholdKm = RateCardPreference.getFarRequestThresholdKm(this)
         val nearThresholdKm = RateCardPreference.getNearRequestThresholdKm(this)
 
-        val actionText = when {
-            distanceKm < nearThresholdKm -> "Accept"
-            distanceKm > farThresholdKm -> if (packageName == "production.ttrides.driver") "Cancel" else "REJECT"
+        val candidateLabels = when {
+            distanceKm < nearThresholdKm -> listOf("Accept")
+            distanceKm > farThresholdKm -> if (packageName == "production.ttrides.driver") {
+                listOf("Cancel", "Decline", "Reject")
+            } else {
+                listOf("REJECT", "Decline", "Cancel")
+            }
             else -> null
-        } ?: return
+        } ?: run {
+            lastAlertedRequestKey = key
+            return
+        }
 
-        val root = rootInActiveWindow ?: return
-        val actionBtn = findClickableActionButton(root, actionText)
-        root.recycle()
+        requestActionInFlightKey = key
+        attemptRequestActionWithRetry(
+            packageName = packageName,
+            key = key,
+            distanceKm = distanceKm,
+            candidateLabels = candidateLabels,
+            isAccept = distanceKm < nearThresholdKm,
+            attempt = 1,
+            maxAttempts = 6,
+        )
+    }
 
+    private fun attemptRequestActionWithRetry(
+        packageName: String,
+        key: String,
+        distanceKm: Double,
+        candidateLabels: List<String>,
+        isAccept: Boolean,
+        attempt: Int,
+        maxAttempts: Int,
+    ) {
 
-////////////////////////////////////////////////////////////////////////////////////////////////////
-        // if (actionBtn != null) {
-        //     val result = actionBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        //     actionBtn.recycle()
-        //     logBoth("Tapped '$actionText' for $packageName (dist: ${distanceKm}km), result=$result")
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+        if (!RateCardPreference.isSnipeModeEnabled(this) ||
+            acceptedPackage != null ||
+            FareTrackingService.activeSnapshot != null
+        ) {
+            requestActionInFlightKey = null
+            return
+        }
 
-        //     // Guard 2: Set temporary accept lock with 5s timeout fallback
-        //     if (result && actionText == "Accept") {
-        //         setAcceptedPackageWithTimeout(packageName)
-        //     }
-        // } else {
-        //     logBoth("Could not immediately find '$actionText' on $packageName. Scheduling retry...")
+        val root = rootInActiveWindow
+        if (root != null && root.packageName?.toString() == packageName) {
+            var clickedLabel: String? = null
+            for (label in candidateLabels) {
+                val actionBtn = findClickableActionButton(root, label)
+                if (actionBtn != null) {
+                    val result = actionBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    actionBtn.recycle()
+                    if (result) {
+                        clickedLabel = label
+                        break
+                    }
+                }
+            }
 
-        //     Handler(Looper.getMainLooper()).postDelayed({
-        //         if (acceptedPackage != null) return@postDelayed
-        //         val retryRoot = rootInActiveWindow ?: return@postDelayed
-        //         val retryBtn = findClickableActionButton(retryRoot, actionText)
-        //         retryRoot.recycle()
-        //         if (retryBtn != null) {
-        //             val res = retryBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        //             retryBtn.recycle()
-        //             logBoth("Retry tapped '$actionText' for $packageName, result=$res")
-                    
-        //             if (res && actionText == "Accept") {
-        //                 setAcceptedPackageWithTimeout(packageName)
-        //             }
-        //         } else {
-        //             logBoth("Retry failed to find '$actionText' on $packageName")
-        //         }
-        //     }, 300)
-        // }
-////////////////////////////////////////////////////////////////////////////////////////////////////        
+            if (clickedLabel != null) {
+                root.recycle()
+                lastAlertedRequestKey = key
+                requestActionInFlightKey = null
+                logBoth("Tapped '$clickedLabel' for $packageName (dist: ${distanceKm}km, attempt=$attempt)")
+                if (isAccept) {
+                    setAcceptedPackageWithTimeout(packageName)
+                }
+                return
+            }
+
+            if (attempt >= maxAttempts) {
+                val descriptors = mutableListOf<String>()
+                collectClickableDescriptors(root, descriptors)
+                logBoth(
+                    "Failed to tap ${candidateLabels.joinToString("/")} on $packageName after $attempt attempts " +
+                        "(dist=${distanceKm}km). Clickables: ${descriptors.joinToString(" | ")}",
+                )
+            }
+        }
+        root?.recycle()
+
+        if (attempt < maxAttempts) {
+            Handler(Looper.getMainLooper()).postDelayed({
+                attemptRequestActionWithRetry(
+                    packageName = packageName,
+                    key = key,
+                    distanceKm = distanceKm,
+                    candidateLabels = candidateLabels,
+                    isAccept = isAccept,
+                    attempt = attempt + 1,
+                    maxAttempts = maxAttempts,
+                )
+            }, 300)
+        } else {
+            // Allow subsequent window events for this request to try again rather than locking out permanently
+            requestActionInFlightKey = null
+        }
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     }
 
     private fun detectIncomingRequestDistanceKm(packageName: String, texts: List<String>): Double? =
@@ -962,7 +1021,8 @@ class RideTriggerAccessibilityService : AccessibilityService() {
         val matches = root.findAccessibilityNodeInfosByText(buttonText) ?: return null
         for (match in matches) {
             val ownText = match.text?.toString()?.trim()
-            if (ownText.equals(buttonText, ignoreCase = true)) {
+            val descText = match.contentDescription?.toString()?.trim()
+            if (ownText.equals(buttonText, ignoreCase = true) || descText.equals(buttonText, ignoreCase = true)) {
                 var current: AccessibilityNodeInfo? = match
                 var depth = 0
                 while (current != null && depth < 6) {
